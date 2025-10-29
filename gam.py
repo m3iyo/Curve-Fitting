@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-# gam.py — GAM with linear terms, smooth terms, optional 2D spatial smooth
+# gam.py — GAM with linear terms, smooth terms, optional 2D spatial smooth + PH basemap
 #
 # Example:
-#   py gam.py --csv globalmarket.csv --response QuarterlyCostShare ^
-#     --linear QuarterlyChangeNSA MonthlyChangeNSA QuarterlyChangeSA MonthlyChangeSA YoYChangeMonth ^
-#     --family gamma --plots --outdir figs_gam
+#   py gam.py --csv province.csv --response pov_rate_2018 ^
+#     --linear thresh_2015 thresh_2018 pov_rate_2015 poor_pop_2015k ^
+#     --family gamma --plots --outdir figs_gam ^
+#     --geo "geoBoundaries-PHL-ADM1.geojson" --geo-key shapeName ^
+#     --map-outdir maps_gam --region-col region --weight-col= --geo-simplify 0.005
 #
-# Requirements: pandas numpy statsmodels scikit-learn matplotlib pygam
+# Requirements: pandas numpy statsmodels scikit-learn matplotlib pygam geopandas
 
 import argparse, os
+os.environ.setdefault("OGR_GEOJSON_MAX_OBJ_SIZE", "0")  # allow large GeoJSONs
+
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -41,17 +45,13 @@ def kfold_gam_cv(model_ctor, terms, X, y, weights=None, k=5):
             gam.gridsearch(X_tr, y_tr, weights=w_tr, progress=False)
             gam.fit(X_tr, y_tr, weights=w_tr)
         pred = gam.predict(X_te)
-        # Manual RMSE (avoid sklearn's 'squared' kwarg)
         mse = mean_squared_error(y_te, pred)
         rmses.append(float(np.sqrt(mse)))
         maes.append(float(mean_absolute_error(y_te, pred)))
     return float(np.mean(rmses)), float(np.mean(maes))
 
 def _build_terms(n_linear, n_smooth, has_coords):
-    """
-    Build a proper pygam TermList by summing terms with '+'
-    in the SAME order as the columns in X.
-    """
+    """Build a proper pygam TermList via '+' in the SAME order as X."""
     terms = None
     col_idx = 0
     for _ in range(n_linear):
@@ -61,7 +61,6 @@ def _build_terms(n_linear, n_smooth, has_coords):
         terms = s(col_idx) if terms is None else (terms + s(col_idx))
         col_idx += 1
     if has_coords:
-        # te() uses the next two columns (lon, lat)
         terms = te(col_idx, col_idx+1) if terms is None else (terms + te(col_idx, col_idx+1))
         col_idx += 2
     if terms is None:
@@ -79,7 +78,7 @@ def _plot_basic(outdir, y, yhat, resid):
     plt.tight_layout(); plt.savefig(os.path.join(outdir, "01_hist_response.png")); plt.close()
     # 2) Observed vs Fitted
     plt.figure(); plt.scatter(y, yhat, s=18)
-    lo = min(np.min(y), np.min(yhat)); hi = max(np.max(y), np.max(yhat))
+    lo = float(min(np.min(y), np.min(yhat))); hi = float(max(np.max(y), np.max(yhat)))
     plt.plot([lo, hi], [lo, hi])
     plt.title("Observed vs Fitted"); plt.xlabel("Observed"); plt.ylabel("Fitted")
     plt.tight_layout(); plt.savefig(os.path.join(outdir, "02_obs_vs_fitted.png")); plt.close()
@@ -109,8 +108,134 @@ def _plot_partials(outdir, model, labels):
             fname = lab.replace("(", "").replace(")", "").replace(":", "_").replace(",", "_").replace(" ", "")
             plt.savefig(os.path.join(outdir, f"partial_{i:02d}_{fname}.png")); plt.close()
         except Exception:
-            # Some versions/terms might not support a clean 1D PD grid; skip without failing.
             pass
+
+# ---- Basemap helper (with PSA→shapeName mapper, outline-first, simplify, match report) ----
+def _map_regions(df, value_col, region_col, geo_path, out_png,
+                 weight_col="poor_pop_2018k", geo_key="", simplify_tol=0.0):
+    try:
+        import geopandas as gpd
+        import matplotlib.pyplot as plt
+    except Exception as e:
+        print(f"[map] Skipping map (need geopandas). Error: {e}")
+        return
+
+    # Read geo (pyogrio default, fallback to fiona)
+    try:
+        gdf = gpd.read_file(geo_path)
+    except Exception as e1:
+        try:
+            gdf = gpd.read_file(geo_path, engine="fiona")
+        except Exception as e2:
+            print(f"[map] Failed to read {geo_path} via pyogrio ({e1}) and fiona ({e2})")
+            return
+
+    # Pick the region-name column
+    if geo_key and geo_key in gdf.columns:
+        key = geo_key
+    else:
+        candidates = ["shapeName","ADM1_EN","NAME_1","REGION","Region","NAME","name"]
+        key = next((c for c in candidates if c in gdf.columns), None)
+    if key is None:
+        print(f"[map] Could not find region name field in {list(gdf.columns)}")
+        return
+
+    # --- Normalize + map names: CSV (PSA labels) -> GeoJSON (shapeName) ---
+    def norm_basic(s: str) -> str:
+        s = str(s)
+        for ch in ["\u2013", "\u2014"]:  # en/em dashes → hyphen
+            s = s.replace(ch, "-")
+        s = s.replace("*", "").strip().lower()
+        s = " ".join(s.split())  # collapse spaces
+        return s
+
+    # PSA long labels → geoBoundaries shapeName (lowercased)
+    psa_to_shape = {
+        "national capital region (ncr)": "ncr",
+        "cordillera administrative region (car)": "car",
+        "region i (ilocos region)": "ilocos region",
+        "region ii (cagayan valley)": "cagayan valley",
+        "region iii (central luzon)": "central luzon",
+        "region iv-a (calabarzon)": "calabarzon",
+        "mimaropa region": "mimaropa",
+        "region v (bicol region)": "bicol region",
+        "region vi (western visayas)": "western visayas",
+        "region vii (central visayas)": "central visayas",
+        "region viii (eastern visayas)": "eastern visayas",
+        "region ix (zamboanga peninsula)": "zamboanga peninsula",
+        "region x (northern mindanao)": "northern mindanao",
+        "region xi (davao region)": "davao region",
+        "region xii (soccsksargen)": "soccsksargen",
+        "region xiii (caraga)": "caraga",
+        "autonomous region in muslim mindanao (armm)": "armm",
+    }
+
+    def norm_csv_to_shape(s: str) -> str:
+        b = norm_basic(s)
+        return psa_to_shape.get(b, b)
+
+    # Build join keys
+    gdf["_join_key"] = gdf[key].map(lambda v: norm_basic(v))
+    dd = df.copy()
+    dd["_join_key"] = dd[region_col].map(lambda v: norm_csv_to_shape(v))
+
+    # Aggregate CSV to region (weighted or simple mean)
+    if weight_col and (weight_col in dd.columns):
+        sub = dd[["_join_key", value_col, weight_col]].copy()
+        sub[value_col]  = pd.to_numeric(sub[value_col],  errors="coerce")
+        sub[weight_col] = pd.to_numeric(sub[weight_col], errors="coerce")
+        sub = sub.dropna()
+        if len(sub) == 0:
+            print("[map] No valid rows for weighted mean; falling back to simple mean.")
+            reg = dd[["_join_key", value_col]].dropna().groupby("_join_key", as_index=False).mean(numeric_only=True)
+        else:
+            agg = (sub.assign(wy=sub[value_col]*sub[weight_col])
+                      .groupby("_join_key", as_index=False)
+                      .agg(total_wy=("wy","sum"), total_w=(weight_col,"sum")))
+            agg[value_col] = agg["total_wy"]/agg["total_w"]
+            reg = agg[["_join_key", value_col]]
+    else:
+        reg = dd[["_join_key", value_col]].dropna().groupby("_join_key", as_index=False).mean(numeric_only=True)
+
+    # Merge to geometry
+    mg = gdf.merge(reg, on="_join_key", how="left")
+
+    # Match report
+    matched = mg[value_col].notna().sum()
+    total = len(mg)
+    print(f"[map] Matched {matched}/{total} regions.")
+    # Save unmatched list for debugging
+    try:
+        unmatched = mg.loc[mg[value_col].isna(), [key]].drop_duplicates()
+        if len(unmatched):
+            base = os.path.splitext(out_png)[0]
+            unmatched.to_csv(base + "_unmatched.csv", index=False)
+            print(f"[map] Wrote unmatched list: {base}_unmatched.csv")
+    except Exception:
+        pass
+
+    # Simplify geometry (optional)
+    if simplify_tol and hasattr(mg, "geometry"):
+        try:
+            mg["geometry"] = mg.geometry.simplify(simplify_tol, preserve_topology=True)
+        except Exception:
+            pass
+
+    # Always draw outline first
+    ax = mg.plot(edgecolor="black", linewidth=0.4, facecolor="none")
+    # Overlay filled polygons where data exists
+    has_val = mg.dropna(subset=[value_col])
+    if len(has_val):
+        has_val.plot(ax=ax, column=value_col, legend=True,
+                     edgecolor="black", linewidth=0.3, cmap="viridis")
+
+    ax.set_axis_off()
+    ax.set_title(f"Philippines — {value_col} by Region", pad=8)
+    fig = ax.get_figure()
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=180)
+    plt.close(fig)
+    print(f"[map] Saved {out_png}")
 
 # ----------------- main -----------------
 
@@ -125,6 +250,14 @@ def main():
     ap.add_argument("--family", choices=["gamma","gaussian"], default="gamma")
     ap.add_argument("--plots", action="store_true", help="Save diagnostic & partial plots")
     ap.add_argument("--outdir", default="figs_gam")
+    # Mapping / output args
+    ap.add_argument("--geo", default="", help="Path to PH Admin-1 GeoJSON/GPKG to render basemap")
+    ap.add_argument("--geo-key", default="", help="Region field in GeoJSON (e.g., shapeName)")
+    ap.add_argument("--region-col", default="region", help="Region name column in CSV")
+    ap.add_argument("--weight-col", default="poor_pop_2018k", help="Weight column for region mean ('' for simple mean)")
+    ap.add_argument("--map-outdir", default="maps_gam", help="Output folder for choropleths")
+    ap.add_argument("--geo-simplify", type=float, default=0.0, help="Simplify tolerance for GeoJSON geometries")
+    ap.add_argument("--save-preds", default="", help="Optional: write CSV with fitted values (yhat_gam)")
     args = ap.parse_args()
 
     df = pd.read_csv(args.csv)
@@ -188,26 +321,20 @@ def main():
     r2_like = 1.0 - ss_res/ss_tot if ss_tot > 0 else np.nan
     rmse, mae = kfold_gam_cv(ctor, terms, X, y, weights=w, k=5)
 
-    # ------- NEW: Model statistics (AIC/BIC/GCV/UBRE) -------
+    # Model statistics (AIC/BIC/GCV/UBRE)
     stats = getattr(model, "statistics_", {}) or {}
     aic  = stats.get("AIC", np.nan)
     gcv  = stats.get("GCV", None)
     ubre = stats.get("UBRE", None)
     edof = stats.get("edof", None)
-
     def _total_edof(ed):
-        try:
-            return float(np.sum(ed))  # list/array
+        try: return float(np.sum(ed))
         except Exception:
-            try:
-                return float(ed)      # scalar
-            except Exception:
-                return np.nan
-    k = _total_edof(edof)
+            try: return float(ed)
+            except Exception: return np.nan
+    k_eff = _total_edof(edof)
     n = float(len(y))
-    # AIC = 2k - 2 logLik ; BIC = -2 logLik + k log n = AIC + (log n - 2) * k
-    bic = aic + (np.log(n) - 2.0) * k if np.isfinite(aic) and np.isfinite(k) and n > 0 else np.nan
-    # --------------------------------------------------------
+    bic = aic + (np.log(n) - 2.0) * k_eff if np.isfinite(aic) and np.isfinite(k_eff) and n > 0 else np.nan
 
     # Console report
     print("\n================ GAM RESULTS ================")
@@ -215,38 +342,28 @@ def main():
     print(f"In-sample R²-like: {r2_like:.4f}")
     print(f"AIC: {aic:.3f}" if np.isfinite(aic) else "AIC: NA")
     print(f"BIC: {bic:.3f}" if np.isfinite(bic) else "BIC: NA")
-    if gcv is not None:
-        print(f"GCV: {gcv:.5f}")
-    if ubre is not None:
-        print(f"UBRE: {ubre:.5f}")
+    if gcv is not None:  print(f"GCV: {gcv:.5f}")
+    if ubre is not None: print(f"UBRE: {ubre:.5f}")
     print(f"5-fold CV RMSE: {rmse:.4f}")
     print(f"5-fold CV MAE : {mae:.4f}")
 
-    # Safe Terms report (robust to missing/short stats arrays)
+    # Safe Terms report
     print("\nTerms:")
-    stats = getattr(model, "statistics_", {}) or {}
     pvals = stats.get("p_values", None)
-    edof  = stats.get("edof", None)
-
-    try:
-        n_terms = len(model.terms)
-    except Exception:
-        n_terms = len(labels)
-
+    try: n_terms = len(model.terms)
+    except Exception: n_terms = len(labels)
     for i in range(n_terms):
         label = labels[i] if i < len(labels) else f"term_{i}"
         pv = "NA"
-        ed = "NA"
         try:
             if pvals is not None and i < len(pvals):
                 pv = f"{pvals[i]:.4g}"
-        except Exception:
-            pv = "NA"
+        except Exception: pass
+        ed = "NA"
         try:
             if edof is not None and i < len(edof):
                 ed = f"{edof[i]:.3f}"
-        except Exception:
-            ed = "NA"
+        except Exception: pass
         print(f"  {label:<28} edof={ed:<8} p≈{pv}")
 
     # Plots
@@ -255,6 +372,35 @@ def main():
         resid = y - yhat
         _plot_basic(args.outdir, y, yhat, resid)
         _plot_partials(args.outdir, model, labels)
+
+    # Save predictions (optional)
+    if args.save_preds:
+        out_df = df2.copy()
+        out_df["yhat_gam"] = yhat
+        out_df.to_csv(args.save_preds, index=False)
+        print(f"Saved predictions to {args.save_preds}")
+
+    # Maps
+    if args.geo:
+        _ensure_outdir(args.map_outdir)
+        # Observed map
+        _map_regions(
+            df2, args.response, args.region_col, args.geo,
+            os.path.join(args.map_outdir, f"gam_obs_{args.response}.png"),
+            weight_col=(args.weight_col if args.weight_col else None),
+            geo_key=args.geo_key,
+            simplify_tol=args.geo_simplify
+        )
+        # Predicted map
+        temp = df2.copy()
+        temp["yhat_gam"] = yhat
+        _map_regions(
+            temp, "yhat_gam", args.region_col, args.geo,
+            os.path.join(args.map_outdir, f"gam_pred_{args.response}.png"),
+            weight_col=(args.weight_col if args.weight_col else None),
+            geo_key=args.geo_key,
+            simplify_tol=args.geo_simplify
+        )
 
 if __name__ == "__main__":
     main()
